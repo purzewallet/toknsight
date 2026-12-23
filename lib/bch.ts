@@ -23,12 +23,32 @@ const num = (v: unknown) => Number(cg.toBig(v));
 
 /* ------------------------------ prices ------------------------------ */
 
+/** BCH issued at a block height, from the subsidy schedule (50 BCH, halving every 210,000 blocks). */
+function supplyAtHeight(height: number): number {
+  let supply = 0;
+  for (let start = 0, reward = 50; start <= height; start += 210_000, reward /= 2) {
+    supply += Math.min(210_000, height - start + 1) * reward;
+  }
+  return supply;
+}
+
+/** Price × issued supply, for when the price provider gives no market cap. */
+async function estimateMarketCap(priceUsd: number): Promise<number | null> {
+  try {
+    const latest = await cg.getLatestBlockSummary();
+    return latest ? priceUsd * supplyAtHeight(latest.height) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getBchMarketData(): Promise<{ priceUsd: number | null; marketCapUsd: number | null }> {
   try {
     const url = new URL(process.env.PRICE_API_URL ?? "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin-cash&vs_currencies=usd");
     url.searchParams.set("include_market_cap", "true");
+    const key = process.env.COINGECKO_API_KEY;
     const r = await fetch(url, {
-      headers: { accept: "application/json", "user-agent": "ToknSight/1.0" },
+      headers: { accept: "application/json", "user-agent": "ToknSight/1.0", ...(key ? { "x-cg-demo-api-key": key } : {}) },
       next: { revalidate: 300 },
       signal: AbortSignal.timeout(6000),
     });
@@ -37,10 +57,10 @@ export async function getBchMarketData(): Promise<{ priceUsd: number | null; mar
       if (typeof data?.usd === "number") {
         return {
           priceUsd: data.usd,
-          marketCapUsd: typeof data?.usd_market_cap === "number" ? data.usd_market_cap : null,
+          marketCapUsd: data?.usd_market_cap > 0 ? data.usd_market_cap : await estimateMarketCap(data.usd),
         };
       }
-    }
+    } else console.warn(`CoinGecko price request failed: HTTP ${r.status}`);
   } catch {
     // Try the fallback provider below.
   }
@@ -53,7 +73,8 @@ export async function getBchMarketData(): Promise<{ priceUsd: number | null; mar
     });
     if (!r.ok) return { priceUsd: null, marketCapUsd: null };
     const price = Number((await r.json())?.data?.rates?.USD);
-    return { priceUsd: Number.isFinite(price) && price > 0 ? price : null, marketCapUsd: null };
+    if (!Number.isFinite(price) || price <= 0) return { priceUsd: null, marketCapUsd: null };
+    return { priceUsd: price, marketCapUsd: await estimateMarketCap(price) };
   } catch {
     return { priceUsd: null, marketCapUsd: null };
   }
